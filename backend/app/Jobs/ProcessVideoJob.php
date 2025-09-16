@@ -3,186 +3,167 @@
 namespace App\Jobs;
 
 use App\Models\Video;
-use FFMpeg\FFMpeg;
-use FFMpeg\Format\Video\X264;
-use FFMpeg\FFProbe;
+use Exception;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
-use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Storage;
 
 class ProcessVideoJob implements ShouldQueue
 {
     use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
 
-    protected $videoId;
+    /** @var int */
+    protected int $videoId;
 
-    /**
-     * The number of times the job may be attempted.
-     *
-     * @var int
-     */
-    public $tries = 3;
+    /** จำนวนครั้ง retry */
+    public int $tries = 3;
 
-    /**
-     * The number of seconds the job can run before timing out.
-     *
-     * @var int
-     */
-    public $timeout = 7200; // 2 hours
+    /** timeout สูงสุดของงาน (วินาที) */
+    public int $timeout = 7200; // 2 ชั่วโมง
 
-    /**
-     * Create a new job instance.
-     *
-     * @param int $videoId
-     * @return void
-     */
-    public function __construct($videoId)
+    /** backoff ระหว่าง retry */
+    public array $backoff = [10, 30, 60];
+
+    public function __construct(int $videoId)
     {
         $this->videoId = $videoId;
     }
 
-    /**
-     * Execute the job.
-     *
-     * @return void
-     */
-    public function handle()
+    public function handle(): void
     {
         $video = Video::find($this->videoId);
 
-        if (!$video) {
+        if (! $video) {
             Log::error('Video not found', ['video_id' => $this->videoId]);
             return;
         }
 
+        $disk = Storage::disk('local');
+
         try {
             $video->update(['processing_progress' => 65]);
 
-            $inputPath = storage_path('app/' . $video->video_path);
-            
-            if (!file_exists($inputPath)) {
-                throw new \Exception('Video file not found: ' . $video->video_path);
+            // path ไฟล์ต้นฉบับ (absolute)
+            $inputAbs = $disk->path($video->video_path);
+            if (! file_exists($inputAbs)) {
+                throw new Exception('Video file not found: ' . $video->video_path);
             }
 
-            // Get video information using FFProbe
-            $ffprobe = FFProbe::create([
-                'ffmpeg.binaries'  => '/usr/bin/ffmpeg',
-                'ffprobe.binaries' => '/usr/bin/ffprobe',
+            // ดึงข้อมูลวิดีโอด้วย ffprobe (ตำแหน่งไบนารีจาก .env)
+            $ffmpegBin  = env('FFMPEG_BINARIES', '/usr/bin/ffmpeg');
+            $ffprobeBin = env('FFPROBE_BINARIES', '/usr/bin/ffprobe');
+
+            $ffprobe = \FFMpeg\FFProbe::create([
+                'ffmpeg.binaries'  => $ffmpegBin,
+                'ffprobe.binaries' => $ffprobeBin,
             ]);
 
-            $videoInfo = $ffprobe->streams($inputPath)
-                ->videos()
-                ->first();
-
-            if (!$videoInfo) {
-                throw new \Exception('Could not read video information');
+            $vStream = $ffprobe->streams($inputAbs)->videos()->first();
+            if (! $vStream) {
+                throw new Exception('Could not read video stream information');
             }
 
-            // Get video dimensions and duration
-            $width = $videoInfo->get('width');
-            $height = $videoInfo->get('height');
-            $duration = $ffprobe->format($inputPath)->get('duration');
+            $width    = (int) $vStream->get('width');
+            $height   = (int) $vStream->get('height');
+            $duration = (float) $ffprobe->format($inputAbs)->get('duration');
 
-            // Update video metadata
             $video->update([
-                'resolution' => $width . 'x' . $height,
-                'duration' => round($duration),
-                'processing_progress' => 70,
+                'resolution'           => $width . 'x' . $height,
+                'duration'             => (int) round($duration),
+                'processing_progress'  => 70,
             ]);
 
             Log::info('Video information', [
-                'video_id' => $video->id,
+                'video_id'   => $video->id,
                 'resolution' => $width . 'x' . $height,
-                'duration' => $duration,
+                'duration'   => $duration,
             ]);
 
-            // Define quality variants
-            $qualities = $this->getQualityVariants($width, $height);
-
-            // Create HLS output directory
-            $hlsDir = 'videos/' . $video->id . '/hls';
-            Storage::makeDirectory($hlsDir);
-
-            // Process each quality variant
-            $processedQualities = [];
+            // คุณภาพที่ต้องการประมวลผล (ดูจาก .env ถ้ามี)
+            $qualities = $this->getQualityVariantsFromEnvOrSource($width, $height);
             $totalQualities = count($qualities);
-            $qualityIndex = 0;
-
-            foreach ($qualities as $quality) {
-                $qualityIndex++;
-                Log::info('Processing quality variant', [
-                    'video_id' => $video->id,
-                    'quality' => $quality['name'],
-                ]);
-
-                // Update progress (70% to 95% for processing)
-                $processingProgress = 70 + (($qualityIndex / $totalQualities) * 25);
-                $video->update(['processing_progress' => round($processingProgress)]);
-
-                $outputDir = $hlsDir . '/' . $quality['name'];
-                Storage::makeDirectory($outputDir);
-
-                $playlistPath = storage_path('app/' . $outputDir . '/playlist.m3u8');
-                $segmentPath = storage_path('app/' . $outputDir . '/segment_%03d.ts');
-
-                // Build FFmpeg command
-                $command = $this->buildFFmpegCommand(
-                    $inputPath,
-                    $playlistPath,
-                    $segmentPath,
-                    $quality
-                );
-
-                Log::info('Executing FFmpeg command', [
-                    'video_id' => $video->id,
-                    'command' => $command,
-                ]);
-
-                // Execute FFmpeg command
-                $output = [];
-                $returnCode = 0;
-                exec($command . ' 2>&1', $output, $returnCode);
-
-                if ($returnCode !== 0) {
-                    throw new \Exception('FFmpeg failed for quality ' . $quality['name'] . ': ' . implode("\n", $output));
-                }
-
-                $processedQualities[] = $quality['name'];
+            if ($totalQualities === 0) {
+                throw new Exception('No quality variants resolved');
             }
 
-            // Generate master playlist
-            $masterPlaylistPath = $hlsDir . '/master.m3u8';
-            $this->generateMasterPlaylist($video->id, $processedQualities, $qualities);
+            // เตรียมโฟลเดอร์ HLS (relative)
+            $hlsRel = "videos/{$video->id}/hls";
+            $disk->makeDirectory($hlsRel);
 
-            // Generate thumbnail
-            $this->generateThumbnail($inputPath, $video->id);
+            $segmentTime = (int) env('HLS_SEGMENT_TIME', 10);
 
-            // Update video status
+            // ประมวลผลทีละคุณภาพ
+            $idx = 0;
+            foreach ($qualities as $q) {
+                $idx++;
+                Log::info('Processing quality variant', [
+                    'video_id' => $video->id,
+                    'quality'  => $q['name'],
+                ]);
+
+                // อัปเดต progress (70% → 95%)
+                $processingProgress = 70 + (($idx / $totalQualities) * 25);
+                $video->update(['processing_progress' => (int) round($processingProgress)]);
+
+                $outRel = "{$hlsRel}/{$q['name']}";
+                $disk->makeDirectory($outRel);
+
+                $playlistAbs = $disk->path("{$outRel}/playlist.m3u8");
+                $segmentAbs  = $disk->path("{$outRel}/segment_%03d.ts");
+
+                $cmd = sprintf(
+                    '%s -i %s -vf "scale=%d:%d" -c:v libx264 -preset fast -crf 23 -c:a aac -b:a 128k -ar 44100 -b:v %s -f hls -hls_time %d -hls_list_size 0 -hls_segment_filename %s %s',
+                    escapeshellarg($ffmpegBin),
+                    escapeshellarg($inputAbs),
+                    $q['width'],
+                    $q['height'],
+                    $q['bitrate'],
+                    $segmentTime,
+                    escapeshellarg($segmentAbs),
+                    escapeshellarg($playlistAbs)
+                );
+
+                $output = [];
+                $code   = 0;
+                exec($cmd . ' 2>&1', $output, $code);
+
+                if ($code !== 0) {
+                    throw new Exception('FFmpeg failed for ' . $q['name'] . ': ' . implode("\n", $output));
+                }
+            }
+
+            // เขียน master playlist (relative)
+            $masterRel = "{$hlsRel}/master.m3u8";
+            $disk->put($masterRel, $this->buildMasterM3U8($qualities));
+
+            // gen thumbnail
+            $this->generateThumbnailWithDisk($disk, $ffmpegBin, $inputAbs, $video->id);
+
+            // อัปเดตผลลัพธ์
             $video->update([
-                'hls_path' => $masterPlaylistPath,
-                'status' => 'completed',
-                'processing_progress' => 100,
+                'hls_path'             => $masterRel,
+                'status'               => 'completed',
+                'processing_progress'  => 100,
                 'processing_completed_at' => now(),
             ]);
 
             Log::info('Video processing completed', [
-                'video_id' => $video->id,
-                'qualities' => $processedQualities,
+                'video_id'  => $video->id,
+                'qualities' => array_column($qualities, 'name'),
             ]);
-
-        } catch (\Exception $e) {
+        } catch (Exception $e) {
             Log::error('Video processing failed', [
-                'video_id' => $video->id,
-                'error' => $e->getMessage(),
+                'video_id' => $video->id ?? null,
+                'error'    => $e->getMessage(),
             ]);
 
-            $video->update([
-                'status' => 'failed',
-                'processing_error' => $e->getMessage(),
+            $video?->update([
+                'status'            => 'failed',
+                'processing_error'  => $e->getMessage(),
             ]);
 
             throw $e;
@@ -190,178 +171,127 @@ class ProcessVideoJob implements ShouldQueue
     }
 
     /**
-     * Get quality variants based on original resolution
-     *
-     * @param int $width
-     * @param int $height
-     * @return array
+     * เลือกคุณภาพจาก .env (VIDEO_QUALITIES) ถ้ามี
+     * และไม่เกินขนาดต้นฉบับ
      */
-    protected function getQualityVariants($width, $height)
+    protected function getQualityVariantsFromEnvOrSource(int $w, int $h): array
     {
-        $qualities = [];
-        
-        // Define all possible qualities
-        $allQualities = [
-            '2k' => ['width' => 2560, 'height' => 1440, 'bitrate' => '6000k', 'name' => '2k'],
-            '1080p' => ['width' => 1920, 'height' => 1080, 'bitrate' => '4500k', 'name' => '1080p'],
-            '720p' => ['width' => 1280, 'height' => 720, 'bitrate' => '2500k', 'name' => '720p'],
-            '480p' => ['width' => 854, 'height' => 480, 'bitrate' => '1000k', 'name' => '480p'],
-            '360p' => ['width' => 640, 'height' => 360, 'bitrate' => '600k', 'name' => '360p'],
+        $map = [
+            '2k'    => ['width'=>2560,'height'=>1440,'bitrate'=>'6000k','name'=>'2k'],
+            '1080p' => ['width'=>1920,'height'=>1080,'bitrate'=>'4500k','name'=>'1080p'],
+            '720p'  => ['width'=>1280,'height'=>720 ,'bitrate'=>'2500k','name'=>'720p'],
+            '480p'  => ['width'=>854 ,'height'=>480 ,'bitrate'=>'1000k','name'=>'480p'],
+            '360p'  => ['width'=>640 ,'height'=>360 ,'bitrate'=>'600k' ,'name'=>'360p'],
         ];
 
-        // Only include qualities that are equal or lower than source
-        foreach ($allQualities as $key => $quality) {
-            if ($quality['width'] <= $width && $quality['height'] <= $height) {
-                $qualities[] = $quality;
+        $envList = trim((string) env('VIDEO_QUALITIES', ''));
+        $want = $envList !== '' ? array_filter(array_map('trim', explode(',', $envList))) : [];
+
+        $pool = $want ? array_intersect_key($map, array_flip($want)) : $map;
+
+        $out = [];
+        foreach ($pool as $q) {
+            if ($q['width'] <= $w && $q['height'] <= $h) {
+                $out[] = $q;
             }
         }
 
-        // Always include at least 360p
-        if (empty($qualities)) {
-            $qualities[] = $allQualities['360p'];
+        if (! $out) {
+            $out[] = $map['360p'];
         }
 
-        return $qualities;
+        return $out;
     }
 
     /**
-     * Build FFmpeg command for HLS conversion
-     *
-     * @param string $inputPath
-     * @param string $playlistPath
-     * @param string $segmentPath
-     * @param array $quality
-     * @return string
+     * สร้าง master.m3u8 ตามรายการคุณภาพ
      */
-    protected function buildFFmpegCommand($inputPath, $playlistPath, $segmentPath, $quality)
+    protected function buildMasterM3U8(array $qualities): string
     {
-        $command = sprintf(
-            'ffmpeg -i %s ' .
-            '-vf "scale=%d:%d" ' .
-            '-c:v libx264 -preset fast -crf 23 ' .
-            '-c:a aac -b:a 128k -ar 44100 ' .
-            '-b:v %s ' .
-            '-f hls ' .
-            '-hls_time 10 ' .
-            '-hls_list_size 0 ' .
-            '-hls_segment_filename %s ' .
-            '%s',
-            escapeshellarg($inputPath),
-            $quality['width'],
-            $quality['height'],
-            $quality['bitrate'],
-            escapeshellarg($segmentPath),
-            escapeshellarg($playlistPath)
-        );
-
-        return $command;
-    }
-
-    /**
-     * Generate master playlist
-     *
-     * @param int $videoId
-     * @param array $qualities
-     * @param array $qualityInfo
-     * @return void
-     */
-    protected function generateMasterPlaylist($videoId, $qualities, $qualityInfo)
-    {
-        $masterContent = "#EXTM3U\n";
-        $masterContent .= "#EXT-X-VERSION:3\n\n";
-
-        foreach ($qualityInfo as $quality) {
-            if (in_array($quality['name'], $qualities)) {
-                $bandwidth = $this->calculateBandwidth($quality['bitrate']);
-                $resolution = $quality['width'] . 'x' . $quality['height'];
-                
-                $masterContent .= sprintf(
-                    "#EXT-X-STREAM-INF:BANDWIDTH=%d,RESOLUTION=%s,NAME=\"%s\"\n",
-                    $bandwidth,
-                    $resolution,
-                    $quality['name']
-                );
-                $masterContent .= $quality['name'] . '/playlist.m3u8' . "\n";
-            }
+        $buf = "#EXTM3U\n#EXT-X-VERSION:3\n\n";
+        foreach ($qualities as $q) {
+            $bandwidth = $this->calculateBandwidth($q['bitrate']);
+            $buf .= sprintf(
+                "#EXT-X-STREAM-INF:BANDWIDTH=%d,RESOLUTION=%dx%d,NAME=\"%s\"\n",
+                $bandwidth,
+                $q['width'],
+                $q['height'],
+                $q['name']
+            );
+            $buf .= $q['name'] . "/playlist.m3u8\n";
         }
-
-        $masterPath = storage_path('app/videos/' . $videoId . '/hls/master.m3u8');
-        file_put_contents($masterPath, $masterContent);
+        return $buf;
     }
 
     /**
-     * Calculate bandwidth from bitrate string
-     *
-     * @param string $bitrate
-     * @return int
+     * แปลง bitrate เช่น '4500k' → bits per second (int)
      */
-    protected function calculateBandwidth($bitrate)
+    protected function calculateBandwidth(string $bitrate): int
     {
-        // Convert bitrate string (e.g., '4500k') to bits per second
-        $value = intval($bitrate);
-        if (strpos($bitrate, 'k') !== false) {
-            $value = $value * 1000 * 8; // Convert kilobits to bits
+        $n = (int) filter_var($bitrate, FILTER_SANITIZE_NUMBER_INT);
+        if (str_contains($bitrate, 'k')) {
+            return $n * 1000 * 8;
         }
-        return $value;
+        if (str_contains($bitrate, 'M') || str_contains($bitrate, 'm')) {
+            return $n * 1000 * 1000 * 8;
+        }
+        // สมมติเป็น kbps ถ้าไม่มีหน่วย
+        return $n * 1000 * 8;
     }
 
     /**
-     * Generate thumbnail from video
-     *
-     * @param string $inputPath
-     * @param int $videoId
-     * @return void
+     * สร้าง thumbnail ด้วย ffmpeg และอัปเดต path ใน DB (relative)
      */
-    protected function generateThumbnail($inputPath, $videoId)
+    protected function generateThumbnailWithDisk($disk, string $ffmpegBin, string $inputAbs, int $videoId): void
     {
         try {
-            $thumbnailDir = 'thumbnails/' . $videoId;
-            Storage::makeDirectory($thumbnailDir);
-            
-            $thumbnailPath = storage_path('app/' . $thumbnailDir . '/thumbnail.jpg');
-            
-            // Extract frame at 5 seconds (or 0 if video is shorter)
-            $command = sprintf(
-                'ffmpeg -i %s -ss 00:00:05 -vframes 1 -vf "scale=640:-1" -y %s 2>&1',
-                escapeshellarg($inputPath),
-                escapeshellarg($thumbnailPath)
+            $thumbRel = "thumbnails/{$videoId}/thumbnail.jpg";
+            $disk->makeDirectory(dirname($thumbRel));
+            $thumbAbs = $disk->path($thumbRel);
+
+            // ดึงเฟรมที่ 5 วินาที (หรือ 0 ถ้าไม่ถึง)
+            $cmd = sprintf(
+                '%s -i %s -ss 00:00:05 -vframes 1 -vf "scale=640:-1" -y %s',
+                escapeshellarg($ffmpegBin),
+                escapeshellarg($inputAbs),
+                escapeshellarg($thumbAbs)
             );
 
-            $output = [];
-            $returnCode = 0;
-            exec($command, $output, $returnCode);
+            $out = [];
+            $code = 0;
+            exec($cmd . ' 2>&1', $out, $code);
 
-            if ($returnCode === 0 && file_exists($thumbnailPath)) {
-                $video = Video::find($videoId);
-                if ($video) {
-                    $video->update(['thumbnail' => $thumbnailDir . '/thumbnail.jpg']);
-                }
+            if ($code === 0 && file_exists($thumbAbs)) {
+                Video::whereKey($videoId)->update(['thumbnail' => $thumbRel]);
+            } else {
+                Log::warning('Failed to generate thumbnail', [
+                    'video_id' => $videoId,
+                    'code'     => $code,
+                    'output'   => implode("\n", $out),
+                ]);
             }
-        } catch (\Exception $e) {
-            Log::warning('Failed to generate thumbnail', [
+        } catch (Exception $e) {
+            Log::warning('Thumbnail generation exception', [
                 'video_id' => $videoId,
-                'error' => $e->getMessage(),
+                'error'    => $e->getMessage(),
             ]);
         }
     }
 
     /**
-     * Handle a job failure
-     *
-     * @param \Throwable $exception
-     * @return void
+     * เมื่อ job fail ถาวร
      */
-    public function failed(\Throwable $exception)
+    public function failed(\Throwable $exception): void
     {
         Log::error('ProcessVideoJob failed', [
             'video_id' => $this->videoId,
-            'error' => $exception->getMessage(),
+            'error'    => $exception->getMessage(),
         ]);
 
         $video = Video::find($this->videoId);
         if ($video) {
             $video->update([
-                'status' => 'failed',
+                'status'           => 'failed',
                 'processing_error' => 'Processing failed: ' . $exception->getMessage(),
             ]);
         }

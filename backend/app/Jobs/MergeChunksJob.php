@@ -5,66 +5,71 @@ namespace App\Jobs;
 use App\Models\Video;
 use App\Models\UploadSession;
 use App\Models\VideoChunk;
+use Exception;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
+use Illuminate\Queue\Middleware\WithoutOverlapping;
 use Illuminate\Queue\SerializesModels;
-use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Storage;
 
 class MergeChunksJob implements ShouldQueue
 {
     use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
 
-    protected $videoId;
-    protected $uploadSessionId;
+    /** @var int */
+    protected int $videoId;
+
+    /** @var int */
+    protected int $uploadSessionId;
 
     /**
-     * The number of times the job may be attempted.
-     *
+     * จำนวนครั้งสูงสุดที่ job จะลองรันใหม่อัตโนมัติ
      * @var int
      */
     public $tries = 3;
 
     /**
-     * The maximum number of unhandled exceptions to allow before failing.
-     *
+     * เวลาสูงสุดที่ job สามารถรันได้ (วินาที)
      * @var int
      */
-    public $maxExceptions = 3;
+    public $timeout = 3600; // 1 ชั่วโมง
 
     /**
-     * The number of seconds the job can run before timing out.
-     *
-     * @var int
+     * backoff ระหว่างการ retry แต่ละครั้ง (วินาที)
+     * @var array<int>
      */
-    public $timeout = 3600; // 1 hour
+    public $backoff = [10, 30, 60];
 
     /**
-     * Create a new job instance.
-     *
-     * @param int $videoId
-     * @param int $uploadSessionId
-     * @return void
+     * ใช้ Queue Middleware กันงานซ้ำ (ต่อ session เดียวกัน)
      */
-    public function __construct($videoId, $uploadSessionId)
+    public function middleware(): array
+    {
+        // กุญแจ lock แยกตาม uploadSessionId; หมดอายุ lock ใน 30 นาที
+        return [
+            (new WithoutOverlapping('merge:' . $this->uploadSessionId))->expireAfter(1800),
+        ];
+    }
+
+    /**
+     * @param  int  $videoId
+     * @param  int  $uploadSessionId
+     */
+    public function __construct(int $videoId, int $uploadSessionId)
     {
         $this->videoId = $videoId;
         $this->uploadSessionId = $uploadSessionId;
     }
 
-    /**
-     * Execute the job.
-     *
-     * @return void
-     */
-    public function handle()
+    public function handle(): void
     {
         $video = Video::find($this->videoId);
         $uploadSession = UploadSession::find($this->uploadSessionId);
 
-        if (!$video || !$uploadSession) {
+        if (! $video || ! $uploadSession) {
             Log::error('Video or upload session not found', [
                 'video_id' => $this->videoId,
                 'upload_session_id' => $this->uploadSessionId,
@@ -72,115 +77,132 @@ class MergeChunksJob implements ShouldQueue
             return;
         }
 
+        // อัปเดตสถานะเริ่ม merge
+        $video->update(['processing_progress' => 40]);
+
+        // ดึงชิ้นส่วนทั้งหมดและเช็คความครบ
+        $chunks = VideoChunk::where('upload_session_id', $uploadSession->id)
+            ->orderBy('chunk_number')
+            ->get();
+
+        $total = $chunks->count();
+        if ($total === 0) {
+            $this->failWithMessage($video, 'No chunks found for session ' . $uploadSession->id);
+            return;
+        }
+
+        // ถ้ามีฟิลด์ total_chunks ใน sessions ให้ตรวจเทียบก่อนรวม
+        if (! empty($uploadSession->total_chunks) && $total < (int) $uploadSession->total_chunks) {
+            $this->failWithMessage($video, "Chunks incomplete: {$total}/{$uploadSession->total_chunks}");
+            return;
+        }
+
+        $disk = Storage::disk('local');
+
+        // path แบบ relative ใน disk (เก็บใน DB ควรเป็น relative เสมอ)
+        $mergedRelPath = "videos/{$video->id}/{$uploadSession->filename}";
+        $tempRelPath   = "temp/processing/{$video->id}_merged.tmp";
+
         try {
-            // Update progress
-            $video->update(['processing_progress' => 40]);
+            // สร้างโฟลเดอร์ที่จำเป็น
+            $disk->makeDirectory("videos/{$video->id}");
+            $disk->makeDirectory('temp/processing');
 
-            // Get all chunks ordered by chunk number
-            $chunks = VideoChunk::where('upload_session_id', $uploadSession->id)
-                ->orderBy('chunk_number')
-                ->get();
-
-            // Create merged file path
-            $mergedFileName = 'videos/' . $video->id . '/' . $uploadSession->filename;
-            $tempMergedPath = 'temp/processing/' . $video->id . '_merged.tmp';
-
-            // Ensure directory exists
-            Storage::makeDirectory(dirname($mergedFileName));
-            Storage::makeDirectory(dirname($tempMergedPath));
-
-            // Create or open the temporary merged file
-            $tempFile = storage_path('app/' . $tempMergedPath);
-            $handle = fopen($tempFile, 'wb');
-
-            if (!$handle) {
-                throw new \Exception('Failed to create temporary file for merging');
+            // สร้างไฟล์ชั่วคราวว่าง ๆ ก่อน
+            $writeStream = $disk->writeStream($tempRelPath, '');
+            if (! $writeStream) {
+                throw new Exception('Failed to create temporary file for merging');
             }
+            fclose($writeStream);
 
-            // Merge chunks
             Log::info('Starting chunk merge', [
                 'video_id' => $video->id,
-                'total_chunks' => $chunks->count(),
+                'total_chunks' => $total,
             ]);
 
-            $processedChunks = 0;
+            // เปิดไฟล์ปลายทางแบบ append stream
+            $destAbs = $disk->path($tempRelPath);
+            $destHandle = fopen($destAbs, 'ab');
+            if ($destHandle === false) {
+                throw new Exception('Failed to open temporary file for writing');
+            }
+
+            $processed = 0;
             foreach ($chunks as $chunk) {
-                $chunkPath = storage_path('app/' . $chunk->chunk_path);
-                
-                if (!file_exists($chunkPath)) {
-                    throw new \Exception('Chunk file not found: ' . $chunk->chunk_path);
+                if (! $disk->exists($chunk->chunk_path)) {
+                    throw new Exception('Chunk file not found: ' . $chunk->chunk_path);
                 }
 
-                $chunkContent = file_get_contents($chunkPath);
-                if ($chunkContent === false) {
-                    throw new \Exception('Failed to read chunk: ' . $chunk->chunk_path);
+                $read = $disk->readStream($chunk->chunk_path);
+                if ($read === false) {
+                    throw new Exception('Failed to read chunk: ' . $chunk->chunk_path);
                 }
 
-                if (fwrite($handle, $chunkContent) === false) {
-                    throw new \Exception('Failed to write chunk to merged file');
-                }
+                // คัดลอก stream (ประหยัดหน่วยความจำกว่าการโหลดทั้งไฟล์ขึ้นมา)
+                stream_copy_to_stream($read, $destHandle);
+                fclose($read);
 
-                $processedChunks++;
-                
-                // Update progress (40% to 60% for merging)
-                $mergeProgress = 40 + (($processedChunks / $chunks->count()) * 20);
-                $video->update(['processing_progress' => round($mergeProgress)]);
-
-                // Free memory
-                unset($chunkContent);
+                $processed++;
+                // อัปเดต progress (40% → 60%)
+                $mergeProgress = 40 + (($processed / $total) * 20);
+                $video->update(['processing_progress' => (int) round($mergeProgress)]);
             }
 
-            fclose($handle);
+            fclose($destHandle);
 
-            // Move merged file to final location
-            $finalPath = storage_path('app/' . $mergedFileName);
-            if (!rename($tempFile, $finalPath)) {
-                throw new \Exception('Failed to move merged file to final location');
+            // ย้ายไฟล์รวมไปตำแหน่งจริง
+            // (ใช้ move ผ่าน Storage เพื่อความเข้ากันได้ของ disk)
+            if (! $disk->move($tempRelPath, $mergedRelPath)) {
+                throw new Exception('Failed to move merged file to final location');
             }
 
-            // Update video record
+            // อัปเดตข้อมูลวิดีโอ
             $video->update([
-                'video_path' => $mergedFileName,
+                'video_path' => $mergedRelPath,
                 'processing_progress' => 60,
             ]);
 
-            // Clean up chunks
+            // ล้างชิ้นส่วน
             Log::info('Cleaning up chunks', ['video_id' => $video->id]);
-            foreach ($chunks as $chunk) {
-                Storage::delete($chunk->chunk_path);
-            }
-            Storage::deleteDirectory('temp/chunks/' . $uploadSession->session_id);
 
-            // Delete chunk records
+            // ลบไฟล์ชิ้นส่วนใน storage และลบบรรทัด DB
+            foreach ($chunks as $chunk) {
+                $disk->delete($chunk->chunk_path);
+            }
             $chunks->each->delete();
+
+            // ลบโฟลเดอร์ temp ของ session
+            if (! empty($uploadSession->session_id)) {
+                $disk->deleteDirectory('temp/chunks/' . $uploadSession->session_id);
+            }
 
             Log::info('Chunks merged successfully', [
                 'video_id' => $video->id,
-                'file_path' => $mergedFileName,
+                'file_path' => $mergedRelPath,
             ]);
 
-            // Dispatch video processing job
-            ProcessVideoJob::dispatch($video->id)
-                ->onQueue('video-processing');
+            // ส่งต่อไปประมวลผลวิดีโอ
+            ProcessVideoJob::dispatch($video->id)->onQueue('video-processing');
 
-        } catch (\Exception $e) {
+        } catch (Exception $e) {
             Log::error('Failed to merge chunks', [
-                'video_id' => $video->id,
+                'video_id' => $video->id ?? null,
                 'error' => $e->getMessage(),
             ]);
 
+            // อัปเดตสถานะล้มเหลว
             $video->update([
                 'status' => 'failed',
                 'processing_error' => 'Failed to merge chunks: ' . $e->getMessage(),
             ]);
 
-            // Clean up on failure
-            if (isset($handle) && is_resource($handle)) {
-                fclose($handle);
-            }
-            
-            if (isset($tempFile) && file_exists($tempFile)) {
-                unlink($tempFile);
+            // ล้างไฟล์ชั่วคราวถ้ามี
+            try {
+                if ($disk->exists($tempRelPath)) {
+                    $disk->delete($tempRelPath);
+                }
+            } catch (\Throwable $t) {
+                // ignore
             }
 
             throw $e;
@@ -188,12 +210,9 @@ class MergeChunksJob implements ShouldQueue
     }
 
     /**
-     * Handle a job failure.
-     *
-     * @param \Throwable $exception
-     * @return void
+     * Called when the job has failed permanently.
      */
-    public function failed(\Throwable $exception)
+    public function failed(\Throwable $exception): void
     {
         Log::error('MergeChunksJob failed', [
             'video_id' => $this->videoId,
@@ -208,5 +227,21 @@ class MergeChunksJob implements ShouldQueue
                 'processing_error' => 'Job failed: ' . $exception->getMessage(),
             ]);
         }
+    }
+
+    /**
+     * Helper: set failed status with message and log.
+     */
+    protected function failWithMessage(Video $video, string $message): void
+    {
+        Log::error('MergeChunksJob precheck failed', [
+            'video_id' => $video->id,
+            'error' => $message,
+        ]);
+
+        $video->update([
+            'status' => 'failed',
+            'processing_error' => $message,
+        ]);
     }
 }
