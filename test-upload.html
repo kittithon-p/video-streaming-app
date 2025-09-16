@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Test Video Upload</title>
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            max-width: 600px;
+            margin: 50px auto;
+            padding: 20px;
+        }
+        input, textarea, button {
+            width: 100%;
+            margin: 10px 0;
+            padding: 10px;
+        }
+        .progress {
+            width: 100%;
+            height: 30px;
+            background: #f0f0f0;
+            border-radius: 5px;
+            overflow: hidden;
+            margin: 20px 0;
+        }
+        .progress-bar {
+            height: 100%;
+            background: #4CAF50;
+            width: 0%;
+            transition: width 0.3s;
+            text-align: center;
+            line-height: 30px;
+            color: white;
+        }
+        .status {
+            padding: 10px;
+            margin: 10px 0;
+            border-radius: 5px;
+        }
+        .success { background: #d4edda; color: #155724; }
+        .error { background: #f8d7da; color: #721c24; }
+        .info { background: #d1ecf1; color: #0c5460; }
+        button:disabled { opacity: 0.5; cursor: not-allowed; }
+    </style>
+</head>
+<body>
+    <h1>📹 Test Video Upload</h1>
+    
+    <div>
+        <input type="text" id="title" placeholder="Video Title" required>
+        <textarea id="description" placeholder="Description (optional)" rows="3"></textarea>
+        <input type="file" id="file" accept="video/*">
+    </div>
+
+    <div class="progress">
+        <div class="progress-bar" id="progressBar">0%</div>
+    </div>
+
+    <div id="status"></div>
+
+    <div>
+        <button id="uploadBtn" onclick="startUpload()">Upload Video</button>
+        <button id="pauseBtn" onclick="pauseUpload()" style="display:none">Pause</button>
+        <button id="resumeBtn" onclick="resumeUpload()" style="display:none">Resume</button>
+        <button id="cancelBtn" onclick="cancelUpload()" style="display:none">Cancel</button>
+    </div>
+
+    <div id="info" style="margin-top: 20px; font-size: 12px; color: #666;">
+        <div>Chunks: <span id="chunks">0/0</span></div>
+        <div>Speed: <span id="speed">0 MB/s</span></div>
+        <div>Status: <span id="videoStatus">Ready</span></div>
+    </div>
+
+    <script>
+        const API_URL = 'http://localhost:8080/api';
+        const CHUNK_SIZE = 5 * 1024 * 1024; // 5MB
+        
+        let file = null;
+        let sessionId = null;
+        let isPaused = false;
+        let uploadedChunks = new Set();
+        let startTime = null;
+        let totalSize = 0;
+
+        function showStatus(msg, type = 'info') {
+            const status = document.getElementById('status');
+            status.className = 'status ' + type;
+            status.textContent = msg;
+        }
+
+        function updateProgress(percent) {
+            const bar = document.getElementById('progressBar');
+            bar.style.width = percent + '%';
+            bar.textContent = Math.round(percent) + '%';
+        }
+
+        async function startUpload() {
+            const title = document.getElementById('title').value;
+            const fileInput = document.getElementById('file');
+            
+            if (!title) {
+                showStatus('Please enter title', 'error');
+                return;
+            }
+            
+            if (!fileInput.files[0]) {
+                showStatus('Please select file', 'error');
+                return;
+            }
+            
+            file = fileInput.files[0];
+            if (file.size > 5 * 1024 * 1024 * 1024) {
+                showStatus('File too large (max 5GB)', 'error');
+                return;
+            }
+
+            document.getElementById('uploadBtn').style.display = 'none';
+            document.getElementById('pauseBtn').style.display = 'inline';
+            document.getElementById('cancelBtn').style.display = 'inline';
+            
+            totalSize = file.size;
+            startTime = Date.now();
+            
+            try {
+                // Initialize session
+                const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
+                
+                const initRes = await fetch(`${API_URL}/upload/init`, {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({
+                        filename: file.name,
+                        fileSize: file.size,
+                        chunkSize: CHUNK_SIZE,
+                        totalChunks: totalChunks,
+                        title: title,
+                        description: document.getElementById('description').value
+                    })
+                });
+                
+                const initData = await initRes.json();
+                if (!initRes.ok) throw new Error(initData.message);
+                
+                sessionId = initData.data.sessionId;
+                showStatus('Uploading...', 'info');
+                
+                // Upload chunks
+                await uploadChunks();
+                
+            } catch (error) {
+                showStatus('Error: ' + error.message, 'error');
+                resetUI();
+            }
+        }
+
+        async function uploadChunks() {
+            const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
+            
+            for (let i = 0; i < totalChunks; i++) {
+                if (isPaused) return;
+                if (uploadedChunks.has(i)) continue;
+                
+                const start = i * CHUNK_SIZE;
+                const end = Math.min(start + CHUNK_SIZE, file.size);
+                const chunk = file.slice(start, end);
+                
+                const formData = new FormData();
+                formData.append('sessionId', sessionId);
+                formData.append('chunkNumber', i);
+                formData.append('chunk', chunk);
+                
+                try {
+                    const res = await fetch(`${API_URL}/upload/chunk`, {
+                        method: 'POST',
+                        body: formData
+                    });
+                    
+                    const data = await res.json();
+                    if (!res.ok) throw new Error(data.message);
+                    
+                    uploadedChunks.add(i);
+                    
+                    // Update UI
+                    const progress = (uploadedChunks.size / totalChunks) * 100;
+                    updateProgress(progress);
+                    document.getElementById('chunks').textContent = `${uploadedChunks.size}/${totalChunks}`;
+                    
+                    // Calculate speed
+                    const elapsed = (Date.now() - startTime) / 1000;
+                    const uploaded = uploadedChunks.size * CHUNK_SIZE;
+                    const speed = (uploaded / elapsed) / (1024 * 1024);
+                    document.getElementById('speed').textContent = speed.toFixed(2) + ' MB/s';
+                    
+                } catch (error) {
+                    showStatus('Chunk upload failed: ' + error.message, 'error');
+                    pauseUpload();
+                    return;
+                }
+            }
+            
+            // Complete upload
+            await completeUpload();
+        }
+
+        async function completeUpload() {
+            try {
+                const res = await fetch(`${API_URL}/upload/complete`, {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({sessionId: sessionId})
+                });
+                
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.message);
+                
+                showStatus('Upload complete! Processing video...', 'success');
+                document.getElementById('videoStatus').textContent = 'Processing';
+                
+                // Monitor processing
+                monitorProcessing();
+                
+            } catch (error) {
+                showStatus('Complete failed: ' + error.message, 'error');
+            }
+        }
+
+        async function monitorProcessing() {
+            const interval = setInterval(async () => {
+                try {
+                    const res = await fetch(`${API_URL}/upload/progress/${sessionId}`);
+                    const data = await res.json();
+                    
+                    if (data.status === 'success') {
+                        const progress = data.data.processingProgress;
+                        updateProgress(progress);
+                        document.getElementById('videoStatus').textContent = data.data.videoStatus;
+                        
+                        if (data.data.videoStatus === 'completed') {
+                            clearInterval(interval);
+                            showStatus('✅ Video ready for streaming!', 'success');
+                            resetUI();
+                        } else if (data.data.videoStatus === 'failed') {
+                            clearInterval(interval);
+                            showStatus('❌ Processing failed', 'error');
+                            resetUI();
+                        }
+                    }
+                } catch (error) {
+                    console.error('Monitor error:', error);
+                }
+            }, 2000);
+        }
+
+        function pauseUpload() {
+            isPaused = true;
+            document.getElementById('pauseBtn').style.display = 'none';
+            document.getElementById('resumeBtn').style.display = 'inline';
+            showStatus('Paused', 'info');
+        }
+
+        async function resumeUpload() {
+            isPaused = false;
+            document.getElementById('resumeBtn').style.display = 'none';
+            document.getElementById('pauseBtn').style.display = 'inline';
+            
+            try {
+                const res = await fetch(`${API_URL}/upload/resume/${sessionId}`, {
+                    method: 'POST'
+                });
+                
+                const data = await res.json();
+                if (data.status === 'success') {
+                    uploadedChunks = new Set(data.data.uploadedChunks);
+                    showStatus('Resuming...', 'info');
+                    await uploadChunks();
+                }
+            } catch (error) {
+                showStatus('Resume failed: ' + error.message, 'error');
+            }
+        }
+
+        async function cancelUpload() {
+            if (!confirm('Cancel upload?')) return;
+            
+            try {
+                await fetch(`${API_URL}/upload/cancel/${sessionId}`, {
+                    method: 'DELETE'
+                });
+                showStatus('Cancelled', 'info');
+            } catch (error) {
+                showStatus('Cancel failed: ' + error.message, 'error');
+            }
+            
+            resetUI();
+        }
+
+        function resetUI() {
+            document.getElementById('uploadBtn').style.display = 'inline';
+            document.getElementById('pauseBtn').style.display = 'none';
+            document.getElementById('resumeBtn').style.display = 'none';
+            document.getElementById('cancelBtn').style.display = 'none';
+            file = null;
+            sessionId = null;
+            isPaused = false;
+            uploadedChunks.clear();
+        }
+    </script>
+</body>
+</html>
